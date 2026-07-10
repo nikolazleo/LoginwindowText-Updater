@@ -5,6 +5,7 @@ Automate keeping your macOS login window text fresh by pulling content from an H
 ## Why This Exists
 
 - Show rotating affirmations or status messages on the lock screen without manual edits.
+- Alternate between multiple API sources and avoid repeating the same message twice in a row.
 - Allow a non-root user to refresh the message safely via a narrowly scoped sudo rule.
 - Avoid rebooting by nudging the system preference cache after each update.
 
@@ -14,17 +15,18 @@ Running `steps.sh` performs the following actions:
 
 1. Installs a privileged helper `/usr/local/sbin/set-loginmessage` that writes the system login window text.
 2. Adds a sudoers entry granting your user passwordless access to that helper only.
-3. Creates `/usr/local/sbin/update_lock_message.sh`, which fetches content from your API, sanitises it, and forwards it to the helper.
-4. Registers the LaunchAgent `com.custom.update-lockmessage.plist` so the updater runs when you log in (and you can uncomment an hourly `StartInterval` if desired).
-5. Triggers an immediate refresh so the new message appears on your next lock.
+3. Creates `/usr/local/var/lockmessage`, a state directory (owned by your user) that tracks rotation position and the last-shown message.
+4. Creates `/usr/local/sbin/update_lock_message.sh`, which rotates through your configured API sources, fetches content, sanitises it, skips repeats, and forwards the result to the helper.
+5. Registers the LaunchAgent `com.custom.update-lockmessage.plist` so the updater runs both at login (`RunAtLoad`) and on a schedule (`StartInterval`, on by default).
+6. Triggers an immediate refresh so the new message appears on your next lock.
 
-All files are installed under `/usr/local/sbin`, `/Library/LaunchAgents`, `/Library/Logs`, and `/etc/sudoers.d`, in keeping with macOS conventions.
+All files are installed under `/usr/local/sbin`, `/usr/local/var/lockmessage`, `/Library/LaunchAgents`, `/Library/Logs`, and `/etc/sudoers.d`, in keeping with macOS conventions.
 
 ## Prerequisites
 
 - macOS with administrative (sudo) access.
 - `curl` (preinstalled on macOS), plus either `jq` or the system `python3` for JSON parsing.
-- An HTTP API that returns a message in its body or a JSON field such as `message`, `msg`, `text`, `value`, or `affirmation`.
+- One or more HTTP APIs that return a message in their body or a JSON field such as `message`, `msg`, `text`, `value`, or `affirmation`.
 
 ## Quick Start
 
@@ -37,16 +39,19 @@ zsh steps.sh
 Before running the script, edit the configurable variables at the top of `steps.sh`:
 
 - `USER_NAME`: macOS short username that will run the updater.
-- `API_URL`: Endpoint returning the text or JSON payload you want displayed.
-- `AUTH_HEADER`: Optional authorization header if the endpoint requires it (example: `Authorization: Bearer sk_xxx`).
+- `API_URLS`: Array of one or more endpoints returning the text or JSON payload you want displayed. The updater rotates through them in order.
+- `API_AUTH_HEADERS`: Array of optional authorization headers, one per entry in `API_URLS` (use `""` for sources that need none), e.g. `'Authorization: Bearer sk_xxx'`. Must be the same length as `API_URLS`.
+- `CRON_INTERVAL_SECONDS`: How often (in seconds) the scheduled refresh runs, in addition to at-login refresh. Defaults to `3600` (hourly).
 
-The script will prompt for your administrator password the first time so it can install the helper, sudoers rule, and LaunchAgent.
+The script will prompt for your administrator password the first time so it can install the helper, sudoers rule, state directory, and LaunchAgent.
 
 ## How the Updater Works
 
-- Fetch: `update_lock_message.sh` uses `curl` (and `AUTH_HEADER` if provided) to retrieve fresh content.
-- Parse: Prefers `jq` when available; otherwise falls back to a tiny embedded Python parser; as a last resort uses the raw response body.
+- Rotate: Each run advances to the next configured `API_URLS` entry (wrapping around), tracked in `/usr/local/var/lockmessage/last_index`.
+- Fetch: Uses `curl` (and the matching auth header, if provided) to retrieve fresh content from that source; a source that fails to respond is skipped in favor of the next one.
+- Parse: Prefers `jq` when available; otherwise falls back to an embedded Python parser; as a last resort uses the raw response body.
 - Sanitize: Replaces newlines and carriage returns with spaces and truncates to 500 characters (macOS renders single-line messages best).
+- Dedup: Skips a candidate that's identical to the last-applied message (`/usr/local/var/lockmessage/last_message`) and keeps rotating, so the same text isn't shown twice in a row; if every source currently matches, it falls back to applying the first one fetched so a message always shows.
 - Apply: Calls `sudo set-loginmessage "<message>"`, which updates `LoginwindowText` and flushes the `cfprefsd` cache.
 
 Logs for successful and failed runs are written to `/Library/Logs/update-lockmessage.{out,err}.log` by the LaunchAgent.
@@ -66,18 +71,23 @@ Lock your Mac (Ctrl+Cmd+Q) and verify the message shows up. If it does not, chec
 
 ## Customising the Schedule
 
-To enable hourly refreshes in addition to the login trigger, edit `/Library/LaunchAgents/com.custom.update-lockmessage.plist`, uncomment the `StartInterval` block, and reload:
+Scheduled refresh is on by default (hourly, via `CRON_INTERVAL_SECONDS`) in addition to the login trigger. To change the interval, either:
+
+- Edit `CRON_INTERVAL_SECONDS` at the top of `steps.sh` and rerun `zsh steps.sh`, or
+- Edit the installed plist directly and reload it:
 
 ```bash
+# edit the <key>StartInterval</key><integer>...</integer> value in the plist, then:
 sudo /bin/launchctl unload /Library/LaunchAgents/com.custom.update-lockmessage.plist
 sudo /bin/launchctl load -w /Library/LaunchAgents/com.custom.update-lockmessage.plist
 ```
 
 ## Maintenance and Troubleshooting
 
-- **Update API credentials**: Edit `/usr/local/sbin/update_lock_message.sh` and rerun `launchctl kickstart gui/$(id -u) com.custom.update-lockmessage`.
+- **Update API sources or credentials**: Edit `API_URLS`/`API_AUTH_HEADERS` in `steps.sh` and rerun `zsh steps.sh` (or edit `/usr/local/sbin/update_lock_message.sh` directly and rerun `launchctl kickstart gui/$(id -u) com.custom.update-lockmessage`).
 - **Missing sudo permissions**: Confirm `/etc/sudoers.d/lockmessage` contains the correct username and helper path.
 - **Parser issues**: Install `jq` via Homebrew (`brew install jq`) for more resilient JSON parsing.
+- **Reset rotation/dedup state**: `rm -f /usr/local/var/lockmessage/last_index /usr/local/var/lockmessage/last_message` (the next run starts over from the first source with no prior message to compare against).
 - **Reset the message**: `sudo /usr/local/sbin/set-loginmessage ""` clears the lock screen text.
 
 ## Uninstalling
@@ -87,6 +97,7 @@ sudo /bin/launchctl unload /Library/LaunchAgents/com.custom.update-lockmessage.p
 sudo rm /Library/LaunchAgents/com.custom.update-lockmessage.plist
 sudo rm /usr/local/sbin/update_lock_message.sh
 sudo rm /usr/local/sbin/set-loginmessage
+sudo rm -rf /usr/local/var/lockmessage
 sudo rm /etc/sudoers.d/lockmessage
 sudo /usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow LoginwindowText
 ```
@@ -97,4 +108,4 @@ Remove the cloned repository directory when finished.
 
 - The sudoers entry is scoped to `set-loginmessage` with arbitrary arguments, which is sufficient because the helper only writes a plist and restarts `cfprefsd`. Review the script before deployment if you require stricter guarantees.
 - macOS Ventura and later may prompt to approve LaunchAgent changes; ensure System Preferences → Privacy & Security allows them.
-- Consider pointing `API_URL` to an internal service or static JSON file if you do not control the remote endpoint.
+- Consider pointing `API_URLS` at internal services or static JSON files if you do not control the remote endpoints.
